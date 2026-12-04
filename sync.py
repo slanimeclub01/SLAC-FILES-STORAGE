@@ -91,13 +91,24 @@ def save_mapping(mapping: dict) -> None:
 
 
 # ----------------------------------------------------------------- items
+_SMART_QUOTES = {"“": '"', "”": '"', "„": '"', "‟": '"',
+                 "‘": "'", "’": "'", "‚": "'", "‛": "'"}
+_INVISIBLE = re.compile(r"[​-‏  ⁠﻿ 　]")
+
+
 def parse_test_items(text: str):
-    text = text.strip().lstrip("﻿")
+    """Phone keyboards turn quotes into curly ones and add invisible characters;
+    clean those up before parsing."""
+    for bad, good in _SMART_QUOTES.items():
+        text = text.replace(bad, good)
+    text = _INVISIBLE.sub(" ", text)
+    text = "\n".join(l for l in text.splitlines() if not l.strip().startswith("```")).strip()
     try:
         data = json.loads(text)
     except json.JSONDecodeError as e:
         print(f"TEST_ITEMS is not valid JSON ({e.msg}, position {e.pos}).")
-        print(f"It must start with [ and look like the example. First character found: {text[:1]!r}")
+        print("It must look like the example: [{\"key\":\"1\", ...}]")
+        print("First characters (unicode codes): " + " ".join(f"{ord(c):04x}" for c in text[:10]))
         raise SystemExit(2)
     return [data] if isinstance(data, dict) else data
 
@@ -280,4 +291,3 @@ async def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(asyncio.run(main()))
-  
