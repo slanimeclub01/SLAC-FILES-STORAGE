@@ -1,0 +1,54 @@
+name: sync
+
+on:
+  schedule:
+    - cron: "0 */4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: sync
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install
+        run: pip install -r requirements.txt
+
+      - name: Sync
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHANNEL_ID: ${{ secrets.TG_CHANNEL_ID }}
+          TEST_ITEMS: ${{ secrets.TEST_ITEMS }}
+          SITE_API_URL: ${{ secrets.SITE_API_URL }}
+          SITE_API_KEY: ${{ secrets.SITE_API_KEY }}
+          MAX_MINUTES: "170"
+        run: python sync.py
+
+      - name: Save progress
+        if: always()
+        run: |
+          git config user.name "sync"
+          git config user.email "sync@users.noreply.github.com"
+          git add mapping.json || true
+          if git diff --cached --quiet; then
+            echo "No new files this run."
+          else
+            git commit -m "update"
+            git pull --rebase origin "${GITHUB_REF_NAME}" || true
+            git push
+          fi
