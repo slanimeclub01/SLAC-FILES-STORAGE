@@ -32,6 +32,7 @@ import re
 import shutil
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 MAPPING_FILE = "mapping.json"
@@ -90,10 +91,21 @@ def save_mapping(mapping: dict) -> None:
 
 
 # ----------------------------------------------------------------- items
+def parse_test_items(text: str):
+    text = text.strip().lstrip("﻿")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as e:
+        print(f"TEST_ITEMS is not valid JSON ({e.msg}, position {e.pos}).")
+        print(f"It must start with [ and look like the example. First character found: {text[:1]!r}")
+        raise SystemExit(2)
+    return [data] if isinstance(data, dict) else data
+
+
 def load_items():
     test = os.environ.get("TEST_ITEMS", "").strip()
     if test:
-        yield from json.loads(test)
+        yield from parse_test_items(test)
         return
     base = os.environ.get("SITE_API_URL", "").strip()
     if not base:
@@ -138,6 +150,50 @@ def download_with_retry(file_id: str, dest_dir: str, tries: int = 3):
     return None
 
 
+# ------------------------------------------------------------ channel peer
+def bot_api(token: str, method: str, **params):
+    data = urllib.parse.urlencode(params).encode()
+    req = urllib.request.Request(f"https://api.telegram.org/bot{token}/{method}", data=data)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r)
+
+
+async def ensure_peer(app, token: str, channel: int) -> bool:
+    """A fresh bot session does not know a private channel yet. Posting a tiny
+    message there (plain Bot API) makes Telegram send the channel to this
+    session as an update, after which get_chat works. The message is deleted."""
+    try:
+        await app.get_chat(channel)
+        return True
+    except Exception as e:  # noqa: BLE001
+        print(f"channel not known yet ({type(e).__name__}), introducing it")
+
+    mid = None
+    ok = False
+    for attempt in range(1, 5):
+        if mid is None:
+            try:
+                res = await asyncio.to_thread(
+                    bot_api, token, "sendMessage",
+                    chat_id=channel, text="sync started", disable_notification="true")
+                mid = res.get("result", {}).get("message_id")
+            except Exception as e:  # noqa: BLE001
+                print(f"  helper post failed: {type(e).__name__}")
+        await asyncio.sleep(4 * attempt)
+        try:
+            await app.get_chat(channel)
+            ok = True
+            break
+        except Exception as e:  # noqa: BLE001
+            print(f"  still not known (attempt {attempt}): {type(e).__name__}")
+    if mid:
+        try:
+            await asyncio.to_thread(bot_api, token, "deleteMessage", chat_id=channel, message_id=mid)
+        except Exception:  # noqa: BLE001
+            pass
+    return ok
+
+
 # ------------------------------------------------------------------ main
 async def main() -> int:
     from pyrogram import Client
@@ -156,10 +212,11 @@ async def main() -> int:
 
     app = Client("sync", api_id=api_id, api_hash=api_hash, bot_token=token, in_memory=True)
     async with app:
-        try:
-            await app.get_chat(channel)  # makes the channel known to this fresh session
-        except Exception as e:  # noqa: BLE001
-            print(f"get_chat warning: {type(e).__name__}")
+        if not await ensure_peer(app, token, channel):
+            print("ERROR: the bot cannot see the channel. Check that TG_CHANNEL_ID is the full id "
+                  "(starts with -100) and that the bot is an admin of that channel "
+                  "(Post Messages + Delete Messages).")
+            return 3
 
         for item in load_items():
             if time.time() - started > budget:
@@ -223,3 +280,4 @@ async def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(asyncio.run(main()))
+  
