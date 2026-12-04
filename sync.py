@@ -26,6 +26,7 @@ Item format:
   }
 """
 import asyncio
+import html
 import json
 import os
 import re
@@ -39,7 +40,19 @@ MAPPING_FILE = "mapping.json"
 WORK_DIR = "work"
 TAG = "@SLAnimeClub"
 SUB = "Sin Sub"
+THUMB = "thumb.jpg"  # optional preview picture (JPEG, max 320x320, under 200 KB)
 BAD_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+
+def build_caption(name: str, link: str = "") -> str:
+    """Caption = file name. If a link is given, the @SLAnimeClub part becomes a
+    clickable link to it (HTML parse mode)."""
+    safe = html.escape(name, quote=False)
+    link = (link or "").strip()
+    if link and TAG in safe:
+        url = html.escape(link, quote=True)
+        safe = safe.replace(TAG, f'<a href="{url}">{TAG}</a>', 1)
+    return safe
 
 
 # ----------------------------------------------------------------- naming
@@ -208,6 +221,7 @@ async def ensure_peer(app, token: str, channel: int) -> bool:
 # ------------------------------------------------------------------ main
 async def main() -> int:
     from pyrogram import Client
+    from pyrogram.enums import ParseMode
     from pyrogram.errors import FloodWait
 
     api_id = int(os.environ["TG_API_ID"])
@@ -216,6 +230,8 @@ async def main() -> int:
     channel = int(os.environ["TG_CHANNEL_ID"])
     budget = float(os.environ.get("MAX_MINUTES", "170")) * 60
     pause = float(os.environ.get("PAUSE_SECONDS", "4"))
+    caption_link = os.environ.get("CAPTION_LINK", "")
+    thumb = THUMB if os.path.isfile(THUMB) else None
     started = time.time()
 
     mapping = load_mapping()
@@ -262,7 +278,12 @@ async def main() -> int:
             for attempt in range(1, 4):
                 try:
                     msg = await app.send_document(
-                        chat_id=channel, document=final, caption=name, force_document=True
+                        chat_id=channel,
+                        document=final,
+                        thumb=thumb,
+                        caption=build_caption(name, caption_link),
+                        parse_mode=ParseMode.HTML,
+                        force_document=True,
                     )
                     break
                 except FloodWait as fw:
