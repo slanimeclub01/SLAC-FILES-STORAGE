@@ -1,0 +1,225 @@
+"""
+Sync tool: copies files from Google Drive into a private Telegram channel and
+records  key -> channel message id  in mapping.json.
+
+Run by GitHub Actions (see .github/workflows/sync.yml). Logs are PUBLIC on a
+public repo, so this script never prints links, file names or titles - only
+keys, sizes and counters.
+
+Env (all from GitHub Secrets):
+  TG_API_ID, TG_API_HASH, TG_BOT_TOKEN, TG_CHANNEL_ID
+  TEST_ITEMS      optional JSON list of items (used instead of the site API)
+  SITE_API_URL    site endpoint that returns items (see load_items)
+  SITE_API_KEY    secret key sent to the site endpoint
+  MAX_MINUTES     time budget for one run (default 170)
+  PAUSE_SECONDS   pause between uploads (default 4)
+
+Item format:
+  {
+    "key": "26268",                 # unique, used in t.me/bot?start=<key>
+    "kind": "episode" | "movie",
+    "series": "Solo Leveling",      # or movie title
+    "season": 1, "episode": 6,      # episodes only
+    "pad": 2,                       # optional: 3 for seasons with 100+ episodes
+    "quality": "720p",
+    "drive_url": "https://drive.google.com/file/d/<ID>/view"
+  }
+"""
+import asyncio
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import urllib.request
+
+MAPPING_FILE = "mapping.json"
+WORK_DIR = "work"
+TAG = "@SLAnimeClub"
+SUB = "Sin Sub"
+BAD_CHARS = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+
+# ----------------------------------------------------------------- naming
+def clean(text: str) -> str:
+    text = BAD_CHARS.sub("", str(text))
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def norm_quality(q) -> str:
+    m = re.search(r"(\d{3,4})\s*p?", str(q), re.I)
+    return f"{m.group(1)}p" if m else clean(q) or "720p"
+
+
+def build_name(item: dict, ext: str) -> str:
+    series = clean(item["series"])
+    q = norm_quality(item.get("quality", "720p"))
+    ext = ext if ext.startswith(".") else "." + ext
+    if item.get("kind", "episode") == "movie":
+        return f"{series} [{q}] [{SUB}] {TAG}{ext}"
+    season = int(item.get("season", 1))
+    episode = int(item["episode"])
+    pad = int(item.get("pad") or (3 if episode >= 100 else 2))
+    return f"{series} [S{season:02d}E{str(episode).zfill(pad)}] [{q}] [{SUB}] {TAG}{ext}"
+
+
+def drive_id(url: str):
+    for pat in (r"/file/d/([A-Za-z0-9_-]{15,})", r"[?&]id=([A-Za-z0-9_-]{15,})",
+                r"/folders/([A-Za-z0-9_-]{15,})"):
+        m = re.search(pat, url or "")
+        if m:
+            return m.group(1)
+    return None
+
+
+# --------------------------------------------------------------- mapping
+def load_mapping() -> dict:
+    try:
+        with open(MAPPING_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def save_mapping(mapping: dict) -> None:
+    tmp = MAPPING_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(mapping, f, separators=(",", ":"), sort_keys=True)
+    os.replace(tmp, MAPPING_FILE)
+
+
+# ----------------------------------------------------------------- items
+def load_items():
+    test = os.environ.get("TEST_ITEMS", "").strip()
+    if test:
+        yield from json.loads(test)
+        return
+    base = os.environ.get("SITE_API_URL", "").strip()
+    if not base:
+        print("No TEST_ITEMS and no SITE_API_URL: nothing to do.")
+        return
+    headers = {"X-Api-Key": os.environ.get("SITE_API_KEY", ""), "User-Agent": "sync/1.0"}
+    after = ""
+    while True:
+        sep = "&" if "?" in base else "?"
+        req = urllib.request.Request(f"{base}{sep}after={after}&limit=200", headers=headers)
+        with urllib.request.urlopen(req, timeout=60) as r:
+            data = json.load(r)
+        for it in data.get("items", []):
+            yield it
+        after = data.get("next")
+        if not after:
+            break
+
+
+# -------------------------------------------------------------- download
+def download(file_id: str, dest_dir: str):
+    import gdown  # imported lazily so tests run without it
+
+    os.makedirs(dest_dir, exist_ok=True)
+    path = gdown.download(id=file_id, output=dest_dir + os.sep, quiet=True, resume=False)
+    if path and os.path.isfile(path) and os.path.getsize(path) > 1_000_000:
+        return path
+    return None
+
+
+def download_with_retry(file_id: str, dest_dir: str, tries: int = 3):
+    for n in range(1, tries + 1):
+        try:
+            path = download(file_id, dest_dir)
+            if path:
+                return path
+            print(f"  download attempt {n} returned nothing")
+        except Exception as e:  # noqa: BLE001
+            print(f"  download attempt {n} failed: {type(e).__name__}")
+        shutil.rmtree(dest_dir, ignore_errors=True)
+        time.sleep(20 * n)
+    return None
+
+
+# ------------------------------------------------------------------ main
+async def main() -> int:
+    from pyrogram import Client
+    from pyrogram.errors import FloodWait
+
+    api_id = int(os.environ["TG_API_ID"])
+    api_hash = os.environ["TG_API_HASH"]
+    token = os.environ["TG_BOT_TOKEN"]
+    channel = int(os.environ["TG_CHANNEL_ID"])
+    budget = float(os.environ.get("MAX_MINUTES", "170")) * 60
+    pause = float(os.environ.get("PAUSE_SECONDS", "4"))
+    started = time.time()
+
+    mapping = load_mapping()
+    done = failed = skipped = 0
+
+    app = Client("sync", api_id=api_id, api_hash=api_hash, bot_token=token, in_memory=True)
+    async with app:
+        try:
+            await app.get_chat(channel)  # makes the channel known to this fresh session
+        except Exception as e:  # noqa: BLE001
+            print(f"get_chat warning: {type(e).__name__}")
+
+        for item in load_items():
+            if time.time() - started > budget:
+                print("Time budget reached, stopping this run.")
+                break
+            key = str(item.get("key", "")).strip()
+            fid = drive_id(item.get("drive_url", ""))
+            if not key or not fid:
+                print(f"[{key or '?'}] skipped: bad item")
+                failed += 1
+                continue
+            if key in mapping and mapping[key].get("d") == fid:
+                skipped += 1
+                continue
+
+            work = os.path.join(WORK_DIR, key)
+            print(f"[{key}] downloading")
+            src = await asyncio.to_thread(download_with_retry, fid, work)
+            if not src:
+                print(f"[{key}] FAILED download")
+                failed += 1
+                continue
+
+            ext = os.path.splitext(src)[1] or ".mkv"
+            name = build_name(item, ext)
+            final = os.path.join(work, name)
+            os.replace(src, final)
+            size = os.path.getsize(final)
+            print(f"[{key}] uploading {size / 1_048_576:.1f} MB")
+
+            msg = None
+            for attempt in range(1, 4):
+                try:
+                    msg = await app.send_document(
+                        chat_id=channel, document=final, caption=name, force_document=True
+                    )
+                    break
+                except FloodWait as fw:
+                    wait = int(getattr(fw, "value", 30)) + 2
+                    print(f"[{key}] flood wait {wait}s")
+                    await asyncio.sleep(wait)
+                except Exception as e:  # noqa: BLE001
+                    print(f"[{key}] upload attempt {attempt} failed: {type(e).__name__}")
+                    await asyncio.sleep(15 * attempt)
+
+            shutil.rmtree(work, ignore_errors=True)
+            if not msg:
+                print(f"[{key}] FAILED upload")
+                failed += 1
+                continue
+
+            mapping[key] = {"m": msg.id, "d": fid, "s": size}
+            save_mapping(mapping)
+            done += 1
+            print(f"[{key}] done (message {msg.id})")
+            await asyncio.sleep(pause)
+
+    print(f"Run finished: uploaded={done} already_done={skipped} failed={failed} total_mapped={len(mapping)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))
