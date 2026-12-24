@@ -174,8 +174,34 @@ def download(file_id: str, dest_dir: str):
     import gdown  # imported lazily so tests run without it
 
     os.makedirs(dest_dir, exist_ok=True)
-    path = gdown.download(id=file_id, output=dest_dir + os.sep, quiet=True, resume=False)
-    if path and os.path.isfile(path) and os.path.getsize(path) > 1_000_000:
+    try:
+        path = gdown.download(id=file_id, output=dest_dir + os.sep, quiet=True, resume=False)
+        if path and os.path.isfile(path) and os.path.getsize(path) > 1_000_000:
+            return path
+    except Exception as e:  # noqa: BLE001
+        print(f"  gdown failed ({type(e).__name__}), trying direct download")
+    return direct_download(file_id, dest_dir)
+
+
+def direct_download(file_id: str, dest_dir: str):
+    """Fallback for the 'too large to scan for viruses' page: ask Google's download host with confirm=t."""
+    url = ("https://drive.usercontent.google.com/download?id=" + urllib.parse.quote(file_id)
+           + "&export=download&confirm=t")
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        ctype = r.headers.get("Content-Type", "")
+        if "text/html" in ctype:
+            print("  direct download got a web page (file not public, or quota reached)")
+            return None
+        name = "file.mp4"
+        cd = r.headers.get("Content-Disposition", "")
+        m = re.search(r"filename\*?=(?:UTF-8'')?\"?([^\";]+)", cd)
+        if m:
+            name = os.path.basename(urllib.parse.unquote(m.group(1)))
+        path = os.path.join(dest_dir, name)
+        with open(path, "wb") as f:
+            shutil.copyfileobj(r, f, 1024 * 1024)
+    if os.path.getsize(path) > 1_000_000:
         return path
     return None
 
