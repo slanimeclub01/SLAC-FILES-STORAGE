@@ -218,6 +218,37 @@ async def ensure_peer(app, token: str, channel: int) -> bool:
     return ok
 
 
+# ------------------------------------------------------------ ready ping
+def ping_site() -> int:
+    """After mapping.json is committed: tell the website which keys are ready (POST <site>/tg-ready).
+    Only keys, never links or names, are sent and printed."""
+    base = os.environ.get("SITE_API_URL", "").strip()
+    if not base:
+        print("No SITE_API_URL: nothing to ping.")
+        return 0
+    url = re.sub(r"/tg-items/?(\?.*)?$", "/tg-ready", base)
+    if url == base:
+        print("SITE_API_URL must end with /tg-items; skipping ping.")
+        return 0
+    keys = [k for k in load_mapping() if re.fullmatch(r"\d+_\d{3,4}p", k)]
+    sent = 0
+    for i in range(0, len(keys), 200):
+        chunk = keys[i:i + 200]
+        req = urllib.request.Request(
+            url, data=json.dumps({"keys": chunk}).encode(),
+            headers={"X-Api-Key": os.environ.get("SITE_API_KEY", ""), "Content-Type": "application/json",
+                     "User-Agent": "sync/1.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                json.load(r)
+            sent += len(chunk)
+        except Exception as e:  # noqa: BLE001
+            print(f"ping failed: {type(e).__name__}")
+            return 1
+    print(f"Pinged site: {sent} keys ready")
+    return 0
+
+
 # ------------------------------------------------------------------ main
 async def main() -> int:
     from pyrogram import Client
@@ -311,4 +342,6 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "ping":
+        sys.exit(ping_site())
     sys.exit(asyncio.run(main()))
