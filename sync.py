@@ -191,7 +191,13 @@ def direct_download(file_id: str, dest_dir: str):
     with urllib.request.urlopen(req, timeout=120) as r:
         ctype = r.headers.get("Content-Type", "")
         if "text/html" in ctype:
-            print("  direct download got a web page (file not public, or quota reached)")
+            page = r.read(200000).decode("utf-8", "ignore")
+            t = re.search(r"<title>(.*?)</title>", page, re.S | re.I)
+            low = page.lower()
+            why = ("sign-in required (file is not shared as 'Anyone with the link')" if "accounts.google.com" in low or "sign in" in low
+                   else "download quota reached for this file" if "quota" in low or "too many users" in low
+                   else "unknown page")
+            print("  direct download got a web page: " + why + " | title: " + (t.group(1).strip()[:80] if t else "-"))
             return None
         name = "file.mp4"
         cd = r.headers.get("Content-Disposition", "")
