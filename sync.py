@@ -13,6 +13,7 @@ Env (all from GitHub Secrets):
   SITE_API_KEY    secret key sent to the site endpoint
   MAX_MINUTES     time budget for one run (default 170)
   PAUSE_SECONDS   pause between uploads (default 4)
+  MAX_GB          optional cap on data downloaded from Drive per run (default 0 = no cap)
 
 Item format:
   {
@@ -79,12 +80,23 @@ def build_name(item: dict, ext: str) -> str:
 
 
 def drive_id(url: str):
-    for pat in (r"/file/d/([A-Za-z0-9_-]{15,})", r"[?&]id=([A-Za-z0-9_-]{15,})",
-                r"/folders/([A-Za-z0-9_-]{15,})"):
-        m = re.search(pat, url or "")
+    url = urllib.parse.unquote(html.unescape((url or "").strip()))
+    for pat in (r"/file/(?:u/\d+/)?d/([A-Za-z0-9_-]{10,})", r"[?&]id=([A-Za-z0-9_-]{10,})",
+                r"/folders/([A-Za-z0-9_-]{10,})", r"/d/([A-Za-z0-9_-]{10,})"):
+        m = re.search(pat, url)
         if m:
             return m.group(1)
     return None
+
+
+def url_shape(url: str) -> str:
+    """Safe to print in public logs: host + path/query with every long token replaced by *."""
+    try:
+        p = urllib.parse.urlparse((url or "").strip())
+        rest = re.sub(r"[A-Za-z0-9_-]{10,}", "*", p.path + ("?" + p.query if p.query else ""))
+        return f"{p.netloc}{rest}"[:120]
+    except Exception:  # noqa: BLE001
+        return "unparsable"
 
 
 # --------------------------------------------------------------- mapping
@@ -124,6 +136,14 @@ def parse_test_items(text: str):
         print("First characters (unicode codes): " + " ".join(f"{ord(c):04x}" for c in text[:10]))
         raise SystemExit(2)
     return [data] if isinstance(data, dict) else data
+
+
+def newest_first(items):
+    """Newest uploads (highest post id) first, so new/ongoing episodes are saved before the old backlog."""
+    def k(it):
+        m = re.match(r"(\d+)_(\d+)p", str(it.get("key", "")))
+        return (-int(m.group(1)), int(m.group(2))) if m else (0, 0)
+    return sorted(list(items), key=k)
 
 
 def load_items():
@@ -261,6 +281,8 @@ async def main() -> int:
     channel = int(os.environ["TG_CHANNEL_ID"])
     budget = float(os.environ.get("MAX_MINUTES", "170")) * 60
     pause = float(os.environ.get("PAUSE_SECONDS", "4"))
+    max_bytes = float(os.environ.get("MAX_GB", "0") or 0) * 1_000_000_000
+    moved = 0
     caption_link = os.environ.get("CAPTION_LINK", "")
     thumb = THUMB if os.path.isfile(THUMB) else None
     started = time.time()
@@ -276,14 +298,17 @@ async def main() -> int:
                   "(Post Messages + Delete Messages).")
             return 3
 
-        for item in load_items():
+        for item in newest_first(load_items()):
             if time.time() - started > budget:
                 print("Time budget reached, stopping this run.")
+                break
+            if max_bytes and moved >= max_bytes:
+                print("Data cap (MAX_GB) reached, stopping this run. The next run continues.")
                 break
             key = str(item.get("key", "")).strip()
             fid = drive_id(item.get("drive_url", ""))
             if not key or not fid:
-                print(f"[{key or '?'}] skipped: bad item")
+                print(f"[{key or '?'}] skipped: bad item ({url_shape(item.get('drive_url', ''))})")
                 failed += 1
                 continue
             if key in mapping and mapping[key].get("d") == fid:
@@ -331,6 +356,7 @@ async def main() -> int:
                 failed += 1
                 continue
 
+            moved += size
             mapping[key] = {"m": msg.id, "d": fid, "s": size}
             save_mapping(mapping)
             done += 1
