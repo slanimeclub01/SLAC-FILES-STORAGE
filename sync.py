@@ -174,6 +174,12 @@ def download(file_id: str, dest_dir: str):
     import gdown  # imported lazily so tests run without it
 
     os.makedirs(dest_dir, exist_ok=True)
+    if os.environ.get("GDRIVE_SA_JSON", "").strip():
+        # Owner-shared service account: official Drive API, no public-link quota page.
+        path = api_download(file_id, dest_dir)
+        if path:
+            return path
+        print("  Drive API download failed, falling back to the public link")
     try:
         path = gdown.download(id=file_id, output=dest_dir + os.sep, quiet=True, resume=False)
         if path and os.path.isfile(path) and os.path.getsize(path) > 1_000_000:
@@ -181,6 +187,47 @@ def download(file_id: str, dest_dir: str):
     except Exception as e:  # noqa: BLE001
         print(f"  gdown failed ({type(e).__name__}), trying direct download")
     return direct_download(file_id, dest_dir)
+
+
+_SA_SESSION = None
+
+
+def api_download(file_id: str, dest_dir: str):
+    """Download with a Google service account (secret GDRIVE_SA_JSON). The file/folder must be shared with its e-mail."""
+    global _SA_SESSION
+    try:
+        from google.oauth2 import service_account
+        from google.auth.transport.requests import AuthorizedSession
+        if _SA_SESSION is None:
+            info = json.loads(os.environ["GDRIVE_SA_JSON"])
+            creds = service_account.Credentials.from_service_account_info(
+                info, scopes=["https://www.googleapis.com/auth/drive.readonly"])
+            _SA_SESSION = AuthorizedSession(creds)
+        base = "https://www.googleapis.com/drive/v3/files/" + urllib.parse.quote(file_id)
+        meta = _SA_SESSION.get(base, params={"fields": "name,size", "supportsAllDrives": "true"}, timeout=60)
+        if meta.status_code != 200:
+            print(f"  Drive API says {meta.status_code} for this file "
+                  f"({'not shared with the service account' if meta.status_code == 404 else 'access problem'})")
+            return None
+        name = os.path.basename(meta.json().get("name") or "file.mp4")
+        path = os.path.join(dest_dir, name)
+        with _SA_SESSION.get(base, params={"alt": "media", "supportsAllDrives": "true", "acknowledgeAbuse": "true"},
+                             stream=True, timeout=120) as r:
+            if r.status_code != 200:
+                reason = ""
+                try:
+                    reason = r.json()["error"]["errors"][0]["reason"]
+                except Exception:  # noqa: BLE001
+                    pass
+                print(f"  Drive API download refused: {r.status_code} {reason}")
+                return None
+            with open(path, "wb") as f:
+                for chunk in r.iter_content(1024 * 1024):
+                    f.write(chunk)
+        return path if os.path.getsize(path) > 1_000_000 else None
+    except Exception as e:  # noqa: BLE001
+        print(f"  Drive API error: {type(e).__name__}")
+        return None
 
 
 def direct_download(file_id: str, dest_dir: str):
