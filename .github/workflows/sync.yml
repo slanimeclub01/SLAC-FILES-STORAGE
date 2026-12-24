@@ -41,6 +41,7 @@ jobs:
           CAPTION_LINK: ${{ secrets.CAPTION_LINK }}
           MAX_MINUTES: "170"
           MAX_GB: "40"
+          GDRIVE_SA_JSON: ${{ secrets.GDRIVE_SA_JSON }}
         run: python sync.py
 
       - name: Save progress
