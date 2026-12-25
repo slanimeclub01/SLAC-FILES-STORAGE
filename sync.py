@@ -360,6 +360,10 @@ async def main() -> int:
     channel = int(os.environ["TG_CHANNEL_ID"])
     budget = float(os.environ.get("MAX_MINUTES", "170")) * 60
     pause = float(os.environ.get("PAUSE_SECONDS", "4"))
+    new_after = int(os.environ.get("NEW_AFTER_ID", "0") or 0)
+    night = time.gmtime().tm_hour in (18, 19, 20, 21, 22)  # 00:00-04:59 Sri Lanka
+    if new_after and not night:
+        print(f"Daytime run: only new uploads (post id > {new_after}); the old backlog waits for the night.")
     max_bytes = float(os.environ.get("MAX_GB", "0") or 0) * 1_000_000_000
     moved = 0
     caption_link = os.environ.get("CAPTION_LINK", "")
@@ -385,6 +389,10 @@ async def main() -> int:
                 print("Data cap (MAX_GB) reached, stopping this run. The next run continues.")
                 break
             key = str(item.get("key", "")).strip()
+            if not night and new_after:
+                m_id = re.match(r"(\d+)_", key)
+                if m_id and int(m_id.group(1)) <= new_after:
+                    continue  # old backlog waits for the night window; only new uploads run in the daytime
             fid = drive_id(item.get("drive_url", ""))
             if not key or not fid:
                 print(f"[{key or '?'}] skipped: bad item ({url_shape(item.get('drive_url', ''))})")
