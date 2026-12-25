@@ -2,9 +2,11 @@ name: sync
 
 on:
   schedule:
-    # Night time in Sri Lanka only (00:00 and 04:00), so Drive is quiet for members in the evening.
-    - cron: "30 18 * * *"
-    - cron: "30 22 * * *"
+    # Safety net every hour (the website starts the bot at once after an upload, see repository_dispatch).
+    # The old backlog is only processed at night in Sri Lanka (see NEW_AFTER_ID), so Drive is quiet for members by day.
+    - cron: "5 * * * *"
+  repository_dispatch:
+    types: [new-upload]
   workflow_dispatch:
 
 concurrency:
@@ -41,6 +43,7 @@ jobs:
           CAPTION_LINK: ${{ secrets.CAPTION_LINK }}
           MAX_MINUTES: "170"
           MAX_GB: "40"
+          NEW_AFTER_ID: ${{ vars.NEW_AFTER_ID }}
           GDRIVE_SA_JSON: ${{ secrets.GDRIVE_SA_JSON }}
         run: python sync.py
 
