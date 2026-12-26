@@ -38,7 +38,6 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHANNEL_ID: ${{ secrets.TG_CHANNEL_ID }}
           TEST_ITEMS: ${{ secrets.TEST_ITEMS }}
-          SITE_API_URL: ${{ secrets.SITE_API_URL }}
           SITE_API_KEY: ${{ secrets.SITE_API_KEY }}
           CAPTION_LINK: ${{ secrets.CAPTION_LINK }}
           MAX_MINUTES: "170"
@@ -61,9 +60,3 @@ jobs:
             git push
           fi
 
-      - name: Tell the website which files are ready
-        if: always()
-        env:
-          SITE_API_URL: ${{ secrets.SITE_API_URL }}
-          SITE_API_KEY: ${{ secrets.SITE_API_KEY }}
-        run: python sync.py ping
