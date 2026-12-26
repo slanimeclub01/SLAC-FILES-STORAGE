@@ -34,7 +34,12 @@ import re
 import shutil
 import sys
 import time
+import base64
+import hashlib
+import hmac
+import struct
 import urllib.error
+import zlib
 import urllib.parse
 import urllib.request
 
@@ -159,10 +164,36 @@ def newest_first(items):
     return sorted(list(items), key=k)
 
 
+ITEMS_FILE = "items.enc"
+
+
+def open_items(text: str, api_key: str):
+    """items.enc is written by the website (encrypted with the Files API key). Returns the item list."""
+    k = hashlib.sha256(b"slac-items|" + api_key.encode()).digest()
+    mk = hashlib.sha256(b"mac|" + k).digest()
+    raw = base64.b64decode(text.strip())
+    nonce, tag, c = raw[:16], raw[16:48], raw[48:]
+    if not hmac.compare_digest(tag, hmac.new(mk, nonce + c, hashlib.sha256).digest()):
+        raise ValueError("items.enc cannot be opened: SITE_API_KEY does not match the site's Files API key")
+    ks = b"".join(hmac.new(k, nonce + struct.pack(">Q", i), hashlib.sha256).digest() for i in range((len(c) + 31) // 32))
+    plain = (int.from_bytes(c, "big") ^ int.from_bytes(ks[:len(c)], "big")).to_bytes(len(c), "big") if c else b""
+    return json.loads(zlib.decompress(plain))
+
+
 def load_items():
     test = os.environ.get("TEST_ITEMS", "").strip()
     if test:
         yield from parse_test_items(test)
+        return
+    if os.path.isfile(ITEMS_FILE):
+        try:
+            with open(ITEMS_FILE, encoding="utf-8") as f:
+                items = open_items(f.read(), os.environ.get("SITE_API_KEY", ""))
+        except Exception as e:  # noqa: BLE001
+            print(f"items.enc: {e}")
+            raise SystemExit(2)
+        print(f"Item list from the repository: {len(items)} files")
+        yield from items
         return
     base = os.environ.get("SITE_API_URL", "").strip()
     if not base:
@@ -387,6 +418,27 @@ def announce_ready(ready, total):
         print(f"announce failed: {type(e).__name__}")
 
 
+def announce_if_complete(mapping: dict, token: str, channel) -> None:
+    """When every file of the item list is saved in the channel, post FILES READY once (again if new files appear later)."""
+    if not os.path.isfile(ITEMS_FILE):
+        return
+    try:
+        with open(ITEMS_FILE, encoding="utf-8") as f:
+            items = open_items(f.read(), os.environ.get("SITE_API_KEY", ""))
+    except Exception:  # noqa: BLE001
+        return
+    keys = [str(i.get("key", "")) for i in items]
+    total = len(keys)
+    if not total or any(k not in mapping for k in keys):
+        return
+    if (mapping.get("_announced") or {}).get("n") == total:
+        return
+    os.environ["TG_BOT_TOKEN"], os.environ["TG_CHANNEL_ID"] = token, str(channel)
+    announce_ready(total, total)
+    mapping["_announced"] = {"n": total}
+    save_mapping(mapping)
+
+
 # ------------------------------------------------------------------ main
 async def main() -> int:
     from pyrogram import Client
@@ -492,6 +544,7 @@ async def main() -> int:
             print(f"[{key}] done (message {msg.id})")
             await asyncio.sleep(pause)
 
+    announce_if_complete(mapping, token, channel)
     print(f"Run finished: uploaded={done} already_done={skipped} failed={failed} total_mapped={len(mapping)}")
     return 0
 
