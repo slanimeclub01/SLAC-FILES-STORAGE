@@ -34,6 +34,7 @@ import re
 import shutil
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -138,6 +139,18 @@ def parse_test_items(text: str):
     return [data] if isinstance(data, dict) else data
 
 
+def explain_http_error(what, e):
+    """Safe diagnostics for the public log: status, who answered, and a short piece of the reply (never keys or links)."""
+    body = ""
+    try:
+        body = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", e.read(400).decode("utf-8", "replace")))[:120]
+    except Exception:  # noqa: BLE001
+        pass
+    h = e.headers or {}
+    who = "Cloudflare" if (h.get("cf-ray") or "cloudflare" in (h.get("server") or "").lower()) else (h.get("server") or "unknown")
+    print(f"{what}: HTTP {e.code} from {who}; cf-mitigated={h.get('cf-mitigated', '-')}; reply: {body}")
+
+
 def newest_first(items):
     """Newest uploads (highest post id) first, so new/ongoing episodes are saved before the old backlog."""
     def k(it):
@@ -160,8 +173,12 @@ def load_items():
     while True:
         sep = "&" if "?" in base else "?"
         req = urllib.request.Request(f"{base}{sep}after={after}&limit=200", headers=headers)
-        with urllib.request.urlopen(req, timeout=60) as r:
-            data = json.load(r)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                data = json.load(r)
+        except urllib.error.HTTPError as e:
+            explain_http_error("items", e)
+            raise
         for it in data.get("items", []):
             yield it
         after = data.get("next")
@@ -339,13 +356,35 @@ def ping_site() -> int:
                      "User-Agent": "sync/1.0"})
         try:
             with urllib.request.urlopen(req, timeout=60) as r:
-                json.load(r)
+                resp = json.load(r)
             sent += len(chunk)
+            if resp.get("all_ready_new"):
+                announce_ready(resp.get("ready", 0), resp.get("total", 0))
+        except urllib.error.HTTPError as e:
+            explain_http_error("ping", e)
+            return 1
         except Exception as e:  # noqa: BLE001
             print(f"ping failed: {type(e).__name__}")
             return 1
     print(f"Pinged site: {sent} keys ready")
     return 0
+
+
+def announce_ready(ready, total):
+    """Post FILES READY into the storage channel (once, when every file on the site is on Telegram)."""
+    token = os.environ.get("TG_BOT_TOKEN", "")
+    channel = os.environ.get("TG_CHANNEL_ID", "")
+    if not token or not channel:
+        return
+    text = (f"\u2705 FILES READY!\n\n{ready} / {total} files are ready on Telegram.\n"
+            "You can now switch on the Telegram tab (Settings > Telegram).")
+    data = urllib.parse.urlencode({"chat_id": channel, "text": text}).encode()
+    try:
+        urllib.request.urlopen(urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendMessage", data=data), timeout=30).read()
+        print("Announced FILES READY in the channel")
+    except Exception as e:  # noqa: BLE001
+        print(f"announce failed: {type(e).__name__}")
 
 
 # ------------------------------------------------------------------ main
@@ -366,6 +405,7 @@ async def main() -> int:
         print(f"Daytime run: only new uploads (post id > {new_after}); the old backlog waits for the night.")
     max_bytes = float(os.environ.get("MAX_GB", "0") or 0) * 1_000_000_000
     moved = 0
+    last_id = ""
     caption_link = os.environ.get("CAPTION_LINK", "")
     thumb = THUMB if os.path.isfile(THUMB) else None
     started = time.time()
@@ -385,7 +425,8 @@ async def main() -> int:
             if time.time() - started > budget:
                 print("Time budget reached, stopping this run.")
                 break
-            if max_bytes and moved >= max_bytes:
+            cur_id = str(item.get("key", "")).split("_")[0]
+            if max_bytes and moved >= max_bytes and cur_id != last_id:  # never stop in the middle of an episode's qualities
                 print("Data cap (MAX_GB) reached, stopping this run. The next run continues.")
                 break
             key = str(item.get("key", "")).strip()
@@ -444,6 +485,7 @@ async def main() -> int:
                 continue
 
             moved += size
+            last_id = cur_id
             mapping[key] = {"m": msg.id, "d": fid, "s": size}
             save_mapping(mapping)
             done += 1
